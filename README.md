@@ -137,6 +137,120 @@ the [benchmark protocol](docs/BENCHMARKING.md), and the
 frames by labeling a raw archive as accepted data. Kinematic playback assigns
 poses and computes geometry; it does not step dynamics or run a policy.
 
+## MimicNow Training & Play (22-DoF Q1)
+
+The `feat/mimicnow-export` branch adds a decoupled pipeline to export Q1 LAFAN1
+motions, curricula, MuJoCo self-collision barriers, and Domain Randomization (DR)
+interfaces for [wangyenjen/MimicNow](https://github.com/wangyenjen/MimicNow)
+(Isaac Lab 3 / Newton backend, Python 3.12, CUDA 13.0).
+
+### 1. Export 50 Hz dataset, curricula & self-collision barriers (in `frax-q1`)
+
+Run on CPU (or Google Colab) after retargeting/sealing your LAFAN1 clips:
+
+```bash
+# 1) Export 30 Hz Q1 retargeted motions -> 50 Hz MimicNow states.npy (width=62) + library.json
+python src/q1_frax/mimicnow_export.py \
+  --input outputs/walking \
+  --output artifacts/mimicnow_q1/lafan1_50hz
+
+# 2) Build bones_categories_v1 curricula.json bound to library.json SHA256
+python src/q1_frax/mimicnow_curricula.py \
+  --library artifacts/mimicnow_q1/lafan1_50hz/library.json \
+  --manifest outputs/walking/manifest.json \
+  --output artifacts/mimicnow_q1/lafan1_50hz/curricula.json
+
+# 3) Sample Q1 MuJoCo self-collision gaps & train LegGapNet (36-dim) / BodyGapNet (66-dim)
+python src/q1_frax/mimicnow_barrier.py \
+  --output artifacts/mimicnow_q1/q1_description \
+  --states-npy artifacts/mimicnow_q1/lafan1_50hz/states.npy \
+  --samples 80000 \
+  --epochs 40 \
+  --device auto
+
+# 4) Verify exporter, curricula, DR hooks, and 22-DoF specs
+pytest tests/test_mimicnow_adapter.py -v
+```
+
+### 2. Apply 22-DoF Q1 patches & launch training (in `MimicNow`)
+
+Clone [wangyenjen/MimicNow](https://github.com/wangyenjen/MimicNow) on a Linux
+GPU workstation (Python 3.12 + CUDA 13.0) and run `tools/setup_env.sh`, then
+copy the Q1 assets and patch files into the MimicNow repository:
+
+| Source (`frax-q1`) | Destination (`MimicNow`) | Purpose |
+|---|---|---|
+| `configs/mimicnow_q1.yaml` | `configs/mimicnow_q1.yaml` | Q1 22-DoF training + DR config (`num_envs=2048`, `validation_envs=128`, `search_groups=16`) |
+| `mimicnow_patches/mimicnow_q1_robot.py` | `mimicnow/robot.py` | 22-DoF Q1 joint order, PD/torque specs, `Q1_CFG` (with `G1_*` aliases) |
+| `mimicnow_patches/mimicnow_q1_symmetry.py` | `mimicnow/symmetry.py` | Exact sagittal reflection (`OBS_DIM=78`, `GOAL_FRAME_DIM=59`, `ACT_DIM=22`) |
+| `mimicnow_patches/mimicnow_q1_self_collision.py` | `mimicnow/self_collision.py` | `LegGapNet` (36-dim) & `BodyGapNet` (66-dim) barrier loader |
+| `src/q1_frax/mimicnow_domain_rand.py` + `mimicnow_patches/mimicnow_q1_env_dr.py` | `mimicnow/` (hooked into `mimicnow/env.py`) | `xi` `(N, 26)` + GPU DR hooks (friction, CoM, PD scale, action latency, pushes, policy obs noise) |
+| `artifacts/mimicnow_q1/lafan1_50hz/*` | `data/lafan1_q1_50hz/` | `states.npy`, `library.json`, `curricula.json` |
+| `artifacts/mimicnow_q1/q1_description/*` + Q1 USD/MJCF | `data/q1_description/` & `data/q1_usd/q1_v3/q1_v3.usda` | `collision_pairs.json`, `leg_gap_net.pt`, `body_gap_net.pt`, robot model |
+
+Warm the kernel cache once per machine, then launch training:
+
+```bash
+# Once per machine (~8 min kernel compilation)
+.venv/bin/python scripts/warm_cache.py --cache-dir runs/code_cache
+
+# Train 22-DoF Q1 policy (writes checkpoint to runs/q1_seed0/final.pt)
+.venv/bin/python scripts/train.py \
+  --config configs/mimicnow_q1.yaml \
+  --seed 0 \
+  --run-dir runs/q1_seed0 \
+  --cache-dir runs/code_cache \
+  --evaluate
+```
+
+- **Domain Randomization**: configured under `domain_rand:` in
+  `configs/mimicnow_q1.yaml`. DR stays off during world-model warmup
+  (`warmup_iters: 250`, matching `wm_only_iters`), then linearly ramps
+  $\alpha \in [0, 1]$ over `ramp_iters: 1000`. Sensor noise applies only to
+  Policy observations (`apply_to_world_model: false`), keeping World Model
+  supervision on clean states.
+- **GPU notes**: `num_envs: 2048` fits 16–32 GB VRAM (RTX 4090 / 5080 / 5090).
+  Keep `validation_envs == search_groups * 8` (`128 == 16 * 8`). On Ada (SM 8.9,
+  e.g. RTX 4090), if `torch._scaled_mm` FP8 raises a cuBLASLt error, disable FP8
+  in `mimicnow/train.py` to fall back to `bf16`.
+
+### 3. Play & Evaluate
+
+- **Play kinematic reference motion (MuJoCo, CPU, in `frax-q1`)** — inspect
+  retargeted motions before training:
+
+  ```bash
+  q1-frax-play outputs/walking/npz/walk2_subject3.npz --show-link-labels
+  q1-frax-render outputs/walking/npz/walk2_subject3.npz artifacts/reference.mp4
+  ```
+
+- **Play trained MimicNow policy interactively (Isaac Lab GUI, in `MimicNow`)**
+  — upstream MimicNow uses `scripts/evaluate.py` (which exposes Isaac Lab's
+  launcher args) rather than a separate `play.py`. Omit `--headless` and select
+  specific clips with `--width 1 --names ...` to watch the policy roll out in
+  the Isaac Lab viewer (`--output` must be a new JSON path):
+
+  ```bash
+  .venv/bin/python scripts/evaluate.py \
+    --checkpoint runs/q1_seed0/final.pt \
+    --motion-dir data/lafan1_q1_50hz \
+    --output runs/q1_seed0/play_walk2.json \
+    --width 1 \
+    --names walk2_subject3
+  ```
+
+- **Full-library headless evaluation (in `MimicNow`)** — evaluates every clip
+  from frame 0 (fails if pelvis height error > 0.25 m or tilt error > 0.8):
+
+  ```bash
+  .venv/bin/python scripts/evaluate.py \
+    --headless \
+    --checkpoint runs/q1_seed0/final.pt \
+    --motion-dir data/lafan1_q1_50hz \
+    --output runs/q1_seed0/eval_seed0.json \
+    --width 128
+  ```
+
 ## Quality evidence
 
 The **0.1.1 default** (full physical pair coverage, foot self-collision volumes,
