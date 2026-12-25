@@ -1,0 +1,114 @@
+# Primebot Q1 v3 (22-DoF) + LAFAN1 training config for MimicNow
+# Place at: configs/mimicnow_q1.yaml
+# Tuned for single consumer GPU (RTX 5080 16GB / RTX 5090 32GB) on LAFAN1 scale.
+
+# --- Feasible initial state (P_init) ---
+start_gap: 0.01
+
+# --- Simulation, rollout & replay (scaled for 16-32 GB VRAM & LAFAN1 clip count) ---
+num_envs: 2048           # RTX 5090 can raise to 4320; RTX 5080 (16GB) recommended 1024-2048
+validation_envs: 128
+search_groups: 16        # Satisfies validation_envs == search_groups * search_variants (16 * 8 = 128)
+max_episode_steps: 500
+utd: 0.4
+action_noise: 0.1
+action_noise_share: 0.5
+buffer_steps: 1000
+replay_archive_levels: 4
+replay_archive_chunks: 4
+replay_archive_chunk_steps: 16
+replay_archive_mix: 0.15
+
+# --- World Model (f_phi) ---
+wm_hidden: [1024, 1024, 1024]   # Sufficient capacity for 22-DoF Q1; raise to [2048]*3 if full LAFAN+mirrors
+wm_window: 8
+wm_batch: 1024
+wm_batches: 8
+wm_batches_after_warmup: 4
+wm_batch_switch_iter: 1200
+wm_only_iters: 250
+wm_semi_implicit: 0.625
+wm_body_loss: 1.0
+
+# --- Actor & Critic ---
+policy_hidden: [1024, 512, 256, 128]
+horizon: 32
+gamma: 0.99
+lam: 0.95
+pi_batch: 1024
+critic_smoothness: 1.0e-3
+adjoint_clip: 3
+
+# --- Optimizers & LR schedule ---
+lr: 2.0e-4
+policy_lr: 6.0e-4
+critic_lr_multiplier: 3
+lr_boost: 3.0
+state_half: 0.82
+state_boost_end: 1.2
+
+# --- Reliable-Region Barrier (calibrated for Primebot Q1 v3 geometry) ---
+leg_clearance: 1.0
+leg_clearance_margin: 0.04      # Verify against Q1 hip width; G1 uses 0.05 m
+admissible_cost: 0.1
+admissible_margin: 0.01
+admissible_floor: 0.01
+
+# --- World-Model Curriculum & Screening ---
+certify_at_t1: 1.0
+screen_evidence_every_s: 60
+screen_evidence_half: 0.95
+certify_wm_exam: 0.6
+failure_review_share: 0.6
+failure_review_levels: 2
+review_recent: 3
+
+# --- Policy EMA hand-in ---
+handin_ema_halflife: 150
+handin_ema_start_s: 300
+
+# --- Domain Randomization (parsed by mimicnow_domain_rand.DomainRandConfig) ---
+domain_rand:
+  enabled: true
+  seed: 0
+  num_joints: 22
+  schedule:
+    warmup_iters: 250           # Match wm_only_iters: keep DR off while WM warms up
+    ramp_iters: 1000
+    min_alpha: 0.0
+    max_alpha: 1.0
+  physics:
+    enabled: true
+    ground_friction: {low: 0.45, high: 1.25}
+    ground_restitution: {low: 0.0, high: 0.08}
+    link_mass_scale: {low: 0.88, high: 1.12}
+    pelvis_payload_kg: {low: -0.5, high: 1.5}
+    pelvis_com_offset_m: {low: -0.025, high: 0.025}
+    joint_armature_scale: {low: 0.85, high: 1.15}
+    joint_damping_add: {low: 0.0, high: 0.15}
+    joint_friction_add: {low: 0.0, high: 0.08}
+  actuator:
+    enabled: true
+    kp_scale: {low: 0.85, high: 1.15}
+    kd_scale: {low: 0.85, high: 1.15}
+    torque_limit_scale: {low: 0.90, high: 1.05}
+    joint_zero_offset_rad: {low: -0.02, high: 0.02}
+  latency:
+    enabled: true
+    min_delay_steps: 0
+    max_delay_steps: 2          # 0-40 ms at 50 Hz
+    resample_on_reset: true
+  sensor_noise:
+    enabled: true
+    apply_to_world_model: false # Clean privileged state for WM, noisy obs for Policy
+    joint_pos_std_rad: 0.015
+    joint_vel_std_rad_s: 0.25
+    ang_vel_std_rad_s: 0.10
+    gravity_std: 0.03
+  perturbation:
+    enabled: true
+    interval_steps: 250         # Every 5 s at 50 Hz
+    probability: 0.5
+    vel_xy_range_m_s: {low: -0.45, high: 0.45}
+    vel_z_range_m_s: {low: -0.10, high: 0.10}
+    ang_vel_yaw_range_rad_s: {low: -0.35, high: 0.35}
